@@ -5,13 +5,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-       "start": "echo 'Starting server...' && node index.js"
+    "start": "echo 'Starting server...' && node index.js"
   },
-
   "engines": {
-  "node": ">=18"
-},
-
+    "node": ">=18"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",

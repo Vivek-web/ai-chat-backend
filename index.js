@@ -2,7 +2,6 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import axios from "axios";
 
 console.log("🚀 Server starting...");
 console.log("Node version:", process.version);
@@ -51,27 +50,29 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
 app.post("/chat", async (req, res) => {
   try {
-    const userMessage = req.body.message;
+    const userMessage = req.body?.message?.trim();
+
+    if (!userMessage) {
+      return res.status(400).json({ error: "Message is required" });
+    }
 
     console.log("📩 Received message:", userMessage);
 
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+    const chosenModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+    const model = genAI.getGenerativeModel({ model: chosenModel });
     const result = await model.generateContent(userMessage);
-    const response = await result.response;
-    const aiText = response.text();
+    const aiText = result.response.text();
 
     console.log("✅ AI response:", aiText.substring(0, 100));
-    res.json({ answer: aiText });
-  }catch (error) {
-  console.error("🔥 Gemini error:", error.message);
-  console.error("Full error:", error);
+    return res.json({ answer: aiText, model: chosenModel });
+  } catch (error) {
+    console.error("🔥 Gemini error:", error.message);
 
-  res.status(500).json({
-    error: "AI error",
-    details: error.message
-  });
-}
-
+    return res.status(500).json({
+      error: "AI error",
+      details: error.message
+    });
+  }
 });
 
 const PORT = process.env.PORT || 3000;
