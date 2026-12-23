@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import { rateLimit } from "express-rate-limit";
 
 console.log("🚀 Server starting...");
 console.log("Node version:", process.version);
@@ -19,8 +20,49 @@ if (!process.env.GEMINI_API_KEY) {
 
 
 const app = express();
-app.use(cors());
+
+// Render runs this app behind one trusted reverse proxy.
+app.set("trust proxy", 1);
+
+const allowedOrigins = new Set([
+  "https://ai-customer-support-chat-gold.vercel.app",
+  "http://localhost:4200",
+  "http://127.0.0.1:4200",
+  ...(process.env.FRONTEND_ORIGIN || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+]);
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Return only the exact requesting origin; never ask cors to emit a wildcard.
+    callback(null, origin && allowedOrigins.has(origin) ? origin : false);
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type"]
+};
+
+// Reject disallowed browser origins with a clear response, including preflights.
+app.use((req, res, next) => {
+  const origin = req.get("Origin");
+  if (origin && !allowedOrigins.has(origin)) {
+    return res.status(403).json({ error: "Origin not allowed" });
+  }
+  next();
+});
+
+// cors handles OPTIONS preflight requests before JSON parsing and route handlers.
+app.use(cors(corsOptions));
 app.use(express.json());
+
+const chatRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many chat requests. Please try again in 15 minutes." }
+});
 
 // Health check endpoint
 app.get("/", (req, res) => {
@@ -68,7 +110,7 @@ If a question is outside your scope, politely redirect the user to NovaTech Solu
 // });
 
 
-app.post("/chat", async (req, res) => {
+app.post("/chat", chatRateLimiter, async (req, res) => {
   try {
     const userMessage = req.body?.message?.trim();
 
