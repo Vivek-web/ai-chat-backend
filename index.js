@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenAI } from "@google/genai";
 import { rateLimit } from "express-rate-limit";
 
 console.log("🚀 Server starting...");
@@ -73,7 +73,7 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok", hasApiKey: !!process.env.GEMINI_API_KEY });
 });
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 const NOVATECH_SYSTEM_INSTRUCTION = `You are the official customer support assistant for NovaTech Solutions, a fictional technology company.
 
@@ -121,12 +121,14 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
     console.log("📩 Received message:", userMessage);
 
     const chosenModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-    const model = genAI.getGenerativeModel({
+    const result = await genAI.models.generateContent({
       model: chosenModel,
-      systemInstruction: NOVATECH_SYSTEM_INSTRUCTION
+      contents: userMessage,
+      config: {
+        systemInstruction: NOVATECH_SYSTEM_INSTRUCTION
+      }
     });
-    const result = await model.generateContent(userMessage);
-    const aiText = result.response.text();
+    const aiText = result.text;
 
     console.log("✅ AI response:", aiText.substring(0, 100));
     return res.json({ answer: aiText, model: chosenModel });
