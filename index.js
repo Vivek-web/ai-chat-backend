@@ -118,12 +118,45 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
       return res.status(400).json({ error: "Message is required" });
     }
 
+    const history = req.body?.history === undefined ? [] : req.body.history;
+    if (!Array.isArray(history)) {
+      return res.status(400).json({ error: "History must be an array" });
+    }
+    if (history.length > 20) {
+      return res.status(400).json({ error: "History cannot contain more than 20 entries" });
+    }
+
+    for (const [index, entry] of history.entries()) {
+      const entryNumber = index + 1;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return res.status(400).json({ error: `History entry ${entryNumber} must be an object` });
+      }
+      if (entry.role !== "user" && entry.role !== "model") {
+        return res.status(400).json({ error: `History entry ${entryNumber} role must be user or model` });
+      }
+      if (!Array.isArray(entry.parts) || entry.parts.length === 0) {
+        return res.status(400).json({ error: `History entry ${entryNumber} must contain a non-empty parts array` });
+      }
+      if (entry.parts.some((part) =>
+        !part || typeof part !== "object" || Array.isArray(part) ||
+        typeof part.text !== "string" || !part.text.trim()
+      )) {
+        return res.status(400).json({ error: `History entry ${entryNumber} parts must contain non-empty text` });
+      }
+    }
+
     console.log("📩 Received message:", userMessage);
 
     const chosenModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+    const contents = history.map((entry) => ({
+      role: entry.role,
+      parts: entry.parts.map((part) => ({ text: part.text.trim() }))
+    }));
+    contents.push({ role: "user", parts: [{ text: userMessage }] });
+
     const result = await genAI.models.generateContent({
       model: chosenModel,
-      contents: userMessage,
+      contents,
       config: {
         systemInstruction: NOVATECH_SYSTEM_INSTRUCTION
       }
