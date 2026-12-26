@@ -154,17 +154,49 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
     }));
     contents.push({ role: "user", parts: [{ text: userMessage }] });
 
-    const result = await genAI.models.generateContent({
-      model: chosenModel,
-      contents,
-      config: {
-        systemInstruction: NOVATECH_SYSTEM_INSTRUCTION
+    let result;
+    let actualModel = chosenModel;
+    try {
+      result = await genAI.models.generateContent({
+        model: chosenModel,
+        contents,
+        config: {
+          systemInstruction: NOVATECH_SYSTEM_INSTRUCTION,
+          httpOptions: {
+            retryOptions: {
+              attempts: 4,
+              initialDelay: 0.5,
+              maxDelay: 4,
+              expBase: 2,
+              jitter: 1,
+              httpStatusCodes: [503]
+            }
+          }
+        }
+      });
+    } catch (error) {
+      if (error?.status !== 503) {
+        throw error;
       }
-    });
+
+      actualModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
+      result = await genAI.models.generateContent({
+        model: actualModel,
+        contents,
+        config: {
+          systemInstruction: NOVATECH_SYSTEM_INSTRUCTION,
+          httpOptions: {
+            retryOptions: {
+              attempts: 1
+            }
+          }
+        }
+      });
+    }
     const aiText = result.text;
 
     console.log("✅ AI response:", aiText.substring(0, 100));
-    return res.json({ answer: aiText, model: chosenModel });
+    return res.json({ answer: aiText, model: actualModel });
   } catch (error) {
     console.error("🔥 Gemini error:", error.message);
 
