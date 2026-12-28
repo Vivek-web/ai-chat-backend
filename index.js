@@ -3,6 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import { rateLimit } from "express-rate-limit";
+import { z } from "zod";
 
 console.log("🚀 Server starting...");
 console.log("Node version:", process.version);
@@ -74,6 +75,17 @@ app.get("/health", (req, res) => {
 });
 
 const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const chatResponseSchema = z.object({
+  answer: z.string().trim().min(1)
+}).strict();
+const chatResponseJsonSchema = {
+  type: "object",
+  properties: {
+    answer: { type: "string" }
+  },
+  required: ["answer"],
+  additionalProperties: false
+};
 
 function estimateGeminiCost(modelName, usageMetadata) {
   const requiredUsageFields = [
@@ -167,9 +179,13 @@ If a question is outside your scope, politely redirect the user to NovaTech Solu
 app.post("/chat", chatRateLimiter, async (req, res) => {
   try {
     const userMessage = req.body?.message?.trim();
+    const streamRequested = req.body?.stream === true;
 
     if (!userMessage) {
       return res.status(400).json({ error: "Message is required" });
+    }
+    if (req.body?.stream !== undefined && typeof req.body.stream !== "boolean") {
+      return res.status(400).json({ error: "Stream must be a boolean" });
     }
 
     const history = req.body?.history === undefined ? [] : req.body.history;
@@ -206,6 +222,116 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
     }));
     contents.push({ role: "user", parts: [{ text: userMessage }] });
 
+    if (streamRequested) {
+      const abortController = new AbortController();
+      let clientDisconnected = false;
+      let deliveredText = false;
+      let activeStream;
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          clientDisconnected = true;
+          abortController.abort();
+          if (activeStream?.return) {
+            void activeStream.return().catch(() => {});
+          }
+        }
+      };
+      res.on("close", onClientClose);
+      res.status(200);
+      res.set({
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no"
+      });
+      res.flushHeaders();
+
+      const sendEvent = (event, data) => {
+        if (!clientDisconnected && !res.destroyed) {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        }
+      };
+
+      const consumeStream = async (model, retryOptions) => {
+        activeStream = await genAI.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction: NOVATECH_SYSTEM_INSTRUCTION,
+            abortSignal: abortController.signal,
+            httpOptions: { retryOptions }
+          }
+        });
+
+        let modelVersion;
+        let usageMetadata;
+        for await (const chunk of activeStream) {
+          if (clientDisconnected) return { modelVersion, usageMetadata };
+          modelVersion = chunk.modelVersion ?? modelVersion;
+          usageMetadata = chunk.usageMetadata ?? usageMetadata;
+          if (chunk.text) {
+            deliveredText = true;
+            sendEvent("delta", { text: chunk.text });
+          }
+        }
+        activeStream = undefined;
+        return { modelVersion, usageMetadata };
+      };
+
+      try {
+        let actualModel = chosenModel;
+        let streamResult;
+        try {
+          streamResult = await consumeStream(chosenModel, {
+            attempts: 4,
+            initialDelay: 0.5,
+            maxDelay: 4,
+            expBase: 2,
+            jitter: 1,
+            httpStatusCodes: [503]
+          });
+        } catch (error) {
+          if (clientDisconnected) return;
+          if (error?.status !== 503 || deliveredText) {
+            throw error;
+          }
+
+          actualModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
+          streamResult = await consumeStream(actualModel, { attempts: 1 });
+        }
+
+        if (clientDisconnected) return;
+        const servedModel = streamResult.modelVersion ?? actualModel;
+        const costEstimate = estimateGeminiCost(servedModel, streamResult.usageMetadata);
+        console.info(JSON.stringify({
+          event: "gemini_usage",
+          selectedPrimaryModel: chosenModel,
+          actualModel,
+          servedModel,
+          inputTokens: streamResult.usageMetadata?.promptTokenCount ?? null,
+          outputTokens: streamResult.usageMetadata?.candidatesTokenCount ?? null,
+          totalTokens: streamResult.usageMetadata?.totalTokenCount ?? null,
+          cachedInputTokens: streamResult.usageMetadata?.cachedContentTokenCount ?? 0,
+          billingTier: "free",
+          actualCostUsd: 0,
+          estimatedPaidCostUsd: costEstimate.estimatedPaidCostUsd,
+          costUnavailableReason: costEstimate.costUnavailableReason
+        }));
+        sendEvent("done", { model: actualModel, servedModel });
+        res.end();
+      } catch (error) {
+        if (!clientDisconnected && !res.destroyed) {
+          console.error("🔥 Gemini error:", error.message);
+          sendEvent("error", { error: "AI error" });
+          res.end();
+        }
+      } finally {
+        res.removeListener("close", onClientClose);
+        if (!abortController.signal.aborted) abortController.abort();
+      }
+      return;
+    }
+
     let result;
     let actualModel = chosenModel;
     try {
@@ -214,6 +340,8 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
         contents,
         config: {
           systemInstruction: NOVATECH_SYSTEM_INSTRUCTION,
+          responseMimeType: "application/json",
+          responseJsonSchema: chatResponseJsonSchema,
           httpOptions: {
             retryOptions: {
               attempts: 4,
@@ -237,6 +365,8 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
         contents,
         config: {
           systemInstruction: NOVATECH_SYSTEM_INSTRUCTION,
+          responseMimeType: "application/json",
+          responseJsonSchema: chatResponseJsonSchema,
           httpOptions: {
             retryOptions: {
               attempts: 1
@@ -245,7 +375,17 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
         }
       });
     }
-    const aiText = result.text;
+    let parsedResponse;
+    try {
+      parsedResponse = JSON.parse(result.text);
+    } catch {
+      throw new Error("Gemini returned invalid JSON");
+    }
+    const validatedResponse = chatResponseSchema.safeParse(parsedResponse);
+    if (!validatedResponse.success) {
+      throw new Error("Gemini response did not match the expected schema");
+    }
+
     const usageMetadata = result.usageMetadata;
     const servedModel = result.modelVersion ?? actualModel;
     const costEstimate = estimateGeminiCost(servedModel, usageMetadata);
@@ -265,7 +405,7 @@ app.post("/chat", chatRateLimiter, async (req, res) => {
       costUnavailableReason: costEstimate.costUnavailableReason
     }));
 
-    return res.json({ answer: aiText, model: actualModel });
+    return res.json({ answer: validatedResponse.data.answer, model: actualModel });
   } catch (error) {
     console.error("🔥 Gemini error:", error.message);
 
