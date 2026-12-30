@@ -1,11 +1,14 @@
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
+import { getAllowedDocumentRoles, parseRoleArgument } from "./document-access.js";
 
 dotenv.config();
 
 const embeddingModel = "gemini-embedding-2";
 const generationModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const userQuery = process.argv.slice(2).join(" ").trim() || "What are your support hours?";
+const { userRole, remainingArgs } = parseRoleArgument(process.argv.slice(2));
+const allowedDocumentRoles = getAllowedDocumentRoles(userRole);
+const userQuery = remainingArgs.join(" ").trim() || "What are your support hours?";
 const thresholdValue = process.env.RAG_MAX_COSINE_DISTANCE;
 const maxCosineDistance = thresholdValue === undefined ? 0.30 : Number(thresholdValue);
 let pool;
@@ -37,12 +40,14 @@ try {
     `SELECT id, document_name, content, embedding <=> $1::vector AS cosine_distance
      FROM document_chunks
      WHERE (embedding <=> $1::vector) <= $2
+       AND metadata->>'required_role' = ANY($3::text[])
      ORDER BY (embedding <=> $1::vector) ASC
      LIMIT 3`,
-    [JSON.stringify(queryEmbedding), maxCosineDistance]
+    [JSON.stringify(queryEmbedding), maxCosineDistance, allowedDocumentRoles]
   );
 
   console.log(`User query: ${userQuery}`);
+  console.log(`User role: ${userRole}`);
   console.log(`Maximum cosine distance: ${maxCosineDistance}`);
   console.log("Retrieved documents:");
   if (documents.length === 0) {

@@ -1,10 +1,13 @@
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
+import { getAllowedDocumentRoles, parseRoleArgument } from "./document-access.js";
 
 dotenv.config();
 
 const model = "gemini-embedding-2";
-const query = "What are your support hours?";
+const { userRole, remainingArgs } = parseRoleArgument(process.argv.slice(2));
+const allowedDocumentRoles = getAllowedDocumentRoles(userRole);
+const query = remainingArgs.join(" ").trim() || "What are your support hours?";
 const embeddingInput = `task: search result | query: ${query}`;
 let pool;
 
@@ -29,12 +32,14 @@ try {
   const { rows } = await pool.query(
     `SELECT id, document_name, content, embedding <=> $1::vector AS cosine_distance
      FROM document_chunks
+     WHERE metadata->>'required_role' = ANY($2::text[])
      ORDER BY embedding <=> $1::vector ASC
      LIMIT 3`,
-    [JSON.stringify(embedding)]
+    [JSON.stringify(embedding), allowedDocumentRoles]
   );
 
   console.log(`Query: ${query}`);
+  console.log(`User role: ${userRole}`);
   if (rows.length === 0) {
     console.log("No matching document chunks found.");
   } else {
